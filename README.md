@@ -91,6 +91,15 @@ any selected tone or graphic EQ mode. Mute or bypass before changing
 coefficients to avoid transients. An I2C error may leave a partial
 configuration: retry successfully before enabling the filter.
 
+## Surround
+
+Surround processing is controlled separately from DAP power, enable, and
+routing. Set its depth with `set_surround_depth(0..=7)`, then turn it on or off
+with `set_surround_enabled(true/false)` (or `enable_surround` /
+`disable_surround`). The depth uses the codec's 3-bit width setting and does
+not itself enable surround or the DAP. The DAP must be powered, enabled, and
+routed to the desired output for the effect to be heard.
+
 ## Credits
 
 - Inspiration is taken from the teensy implementation of the SGTL5000 driver.

@@ -502,6 +502,25 @@ mod tests {
     }
 
     #[test]
+    fn surround_controls_toggle_and_set_depth_without_changing_other_bits() {
+        let mut mock = MockI2c::default();
+        mock.registers.insert(DAP_SGTL_SURROUND, 0xa508);
+        let mut codec = SGTL5000::new(mock);
+
+        run(codec.set_surround_depth(5)).unwrap();
+        assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa558);
+        run(codec.enable_surround()).unwrap();
+        assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa55b);
+        run(codec.disable_surround()).unwrap();
+        assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa558);
+        run(codec.set_surround_enabled(true)).unwrap();
+        assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa55b);
+
+        run(codec.set_surround_depth(8)).unwrap();
+        assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa50b);
+    }
+
+    #[test]
     fn invalid_parameters_and_i2c_errors_are_reported() {
         let mut codec = SGTL5000::new(MockI2c::default());
         assert!(matches!(
@@ -973,7 +992,26 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
     }
 
     pub async fn enable_surround(&mut self) -> Result<bool, I2C::Error> {
-        self.update_configuration(DAP_SGTL_SURROUND, 0b0000_0000, 0b0111_0011)
+        self.set_surround_enabled(true).await
+    }
+
+    pub async fn disable_surround(&mut self) -> Result<bool, I2C::Error> {
+        self.set_surround_enabled(false).await
+    }
+
+    /// Enable or disable SGTL5000 surround processing without changing its depth.
+    pub async fn set_surround_enabled(&mut self, enabled: bool) -> Result<bool, I2C::Error> {
+        self.modify_configuration(DAP_SGTL_SURROUND, 0x0003, if enabled { 0x0003 } else { 0 })
+            .await?;
+        Ok(true)
+    }
+
+    /// Set surround depth using the codec's 3-bit width value (0..=7).
+    ///
+    /// This does not enable surround processing or change other surround
+    /// settings. Values above 7 wrap to the corresponding 3-bit value.
+    pub async fn set_surround_depth(&mut self, depth: u8) -> Result<bool, I2C::Error> {
+        self.modify_configuration(DAP_SGTL_SURROUND, 0x0070, u16::from(depth & 0x07) << 4)
             .await?;
         Ok(true)
     }
