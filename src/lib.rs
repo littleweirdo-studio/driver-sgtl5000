@@ -210,6 +210,14 @@ pub enum FilterError<E> {
     I2c(E),
 }
 
+/// An error setting the DAC volume register.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DacVolumeError<E> {
+    /// Values below 0x3C are reserved by the codec.
+    ReservedValue,
+    I2c(E),
+}
+
 // The SGTL5000 doubles each signed Q1.19 coefficient in the biquad.
 const BIQUAD_SCALE: i64 = 1 << 18;
 
@@ -605,6 +613,21 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
                 configuration[1] = configuration[1] & !(1 << (position - 8));
             }
         }
+    }
+
+    /// Set both DAC channels to the same raw volume register value.
+    ///
+    /// 0x3C is 0 dB, 0xF0 is -90 dB, and 0xFC through 0xFF mute the
+    /// channels. Values below 0x3C are reserved. This does not change the
+    /// separate DAC mute bits in CHIP_ADCDAC_CTRL.
+    pub async fn dac_volume(&mut self, value: u8) -> Result<(), DacVolumeError<I2C::Error>> {
+        if value < 0x3C {
+            return Err(DacVolumeError::ReservedValue);
+        }
+        self.update_configuration(CHIP_DAC_VOL, value, value)
+            .await
+            .map_err(DacVolumeError::I2c)?;
+        Ok(())
     }
 
     /// volume 0 --> 127

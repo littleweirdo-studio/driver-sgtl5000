@@ -221,6 +221,44 @@ fn dap_controls_preserve_unrelated_bits_and_support_bypass() {
 }
 
 #[test]
+fn dac_volume_writes_both_channels_without_changing_mute_bits() {
+    let mut mock = MockI2c::default();
+    mock.registers.insert(CHIP_ADCDAC_CTRL, 0x030c);
+    let mut codec = SGTL5000::new(mock);
+
+    for (value, expected) in [
+        (0x3c, 0x3c3c),
+        (0xf0, 0xf0f0),
+        (0xfc, 0xfcfc),
+        (0xff, 0xffff),
+    ] {
+        run(codec.dac_volume(value)).unwrap();
+        assert_eq!(codec.i2c.writes.last(), Some(&(CHIP_DAC_VOL, expected)));
+    }
+    assert_eq!(codec.i2c.calls, 4);
+    assert_eq!(codec.i2c.registers[&CHIP_ADCDAC_CTRL], 0x030c);
+}
+
+#[test]
+fn dac_volume_rejects_reserved_values_and_reports_i2c_errors() {
+    let mut codec = SGTL5000::new(MockI2c::default());
+    for value in [0x00, 0x3b] {
+        assert_eq!(
+            run(codec.dac_volume(value)),
+            Err(DacVolumeError::ReservedValue)
+        );
+    }
+    assert_eq!(codec.i2c.calls, 0);
+
+    codec.i2c.fail_on = Some(1);
+    assert_eq!(
+        run(codec.dac_volume(0x3c)),
+        Err(DacVolumeError::I2c(ErrorKind::Bus))
+    );
+    assert!(codec.i2c.writes.is_empty());
+}
+
+#[test]
 fn surround_controls_toggle_and_set_depth_without_changing_other_bits() {
     let mut mock = MockI2c::default();
     mock.registers.insert(DAP_SGTL_SURROUND, 0xa508);

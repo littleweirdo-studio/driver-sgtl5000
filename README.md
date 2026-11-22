@@ -37,6 +37,13 @@ cargo +stable test --lib --target {target}
 ESP32-only development dependencies and linker flags are scoped to the Xtensa
 target, so they are not built or applied for host tests.
 
+## DAC volume
+
+Use `codec.dac_volume(value).await?` to set both DAC channels to the same raw
+register value. `0x3C` is 0 dB, `0xF0` is -90 dB, and `0xFC` through `0xFF`
+mute the channels. Values below `0x3C` are reserved and return an error without
+writing to the codec. The separate DAC mute bits are not changed.
+
 ## DAP filters
 
 The codec can apply low-pass, high-pass, band-pass, and notch responses in its
