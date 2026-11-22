@@ -26,6 +26,17 @@ In the example folder you find two ESP32 examples:
 1. loopback test (listen to input and stream it to the output).
 2. play a wav-file continuously.
 
+## Tests
+
+Run the library unit tests on an {target} with (e.g. aarch64-apple-darwin):
+
+```sh
+cargo +stable test --lib --target {target}
+```
+
+ESP32-only development dependencies and linker flags are scoped to the Xtensa
+target, so they are not built or applied for host tests.
+
 ## DAP filters
 
 The codec can apply low-pass, high-pass, band-pass, and notch responses in its
