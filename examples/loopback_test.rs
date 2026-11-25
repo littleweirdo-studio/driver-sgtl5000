@@ -112,11 +112,13 @@ async fn main(spawner: Spawner) {
     sgtl500.set_microphone_gain(0).await;
 
     sgtl500
-        .select_adc_input(driver_sgtl5000::AdcInputSources::LineIn)
+        .select_adc_input(driver_sgtl5000::AdcInputSources::Microphone)
         .await;
+
 
     println!("recording start");
  
+ sgtl500.enable_mixer().await;
     println!("start!");
     sgtl500.enable_audio_processing().await;
   //sgtl500.enable_bass_enhance().await;

@@ -46,9 +46,9 @@ writing to the codec. The separate DAC mute bits are not changed.
 
 ## DAP filters
 
-The codec can apply low-pass, high-pass, band-pass, and notch responses in its
-digital audio processor (DAP). Each response supports 12 or 24 dB/octave; the
-24 dB slope cascades two identical biquad sections. Coefficients are calculated
+The codec can apply low-pass, high-pass, band-pass, notch, low-shelf, and
+high-shelf responses in its digital audio processor (DAP). Each response
+supports 12 or 24 dB slope choices. Coefficients are calculated
 with integer arithmetic, and the codec filters the audio. The `cutoff` and
 `resonance` inputs are normalized `u16` controls compatible with little_weirdo,
 not Hz and Q:
@@ -58,8 +58,13 @@ not Hz and Q:
 - Resonance maps quadratically from Q = 0.5 to Q = 10. A high Q can produce
   significant gain and clipping. The natural frequency is not necessarily the
   -3 dB frequency when Q changes.
-- Zero cutoff, unstable settings, and coefficients outside the codec's 20-bit
-  range return a parameter error. Low-pass and notch responses are also
+- For shelves, `resonance` instead selects -12 to +12 dB gain in 1 dB steps
+  using the same normalized mapping as little_weirdo. The 12/24 slope choices
+  use two/four first-order sections, preserving the total shelf gain. At zero
+  cutoff, low shelf is unity and high shelf is constant gain. Codec coefficient
+  quantization limits accuracy at very low nonzero cutoffs.
+- For the other responses, zero cutoff, unstable settings, and coefficients
+  outside the codec's 20-bit range return a parameter error. Low-pass and notch responses are also
   rejected if quantization changes their unity DC gain by more than 5%.
 
 The following example assumes the codec has already been initialized and
@@ -101,7 +106,7 @@ codec
     .await?;
 ```
 
-These methods replace PEQ band 0 and select one or two active sections.
+These methods replace PEQ bands starting at 0 and select up to four sections.
 Use `set_parametric_eq_enabled(false)` to bypass the EQ while leaving the DAP
 and routing active. For other routes, use `set_dap_input`, `set_dac_input`,
 and `set_i2s_output`. A disabled DAP passes no audio. Enabling PEQ replaces
@@ -114,9 +119,12 @@ configuration: retry successfully before enabling the filter.
 Surround processing is controlled separately from DAP power, enable, and
 routing. Set its depth with `set_surround_depth(0..=7)`, then turn it on or off
 with `set_surround_enabled(true/false)` (or `enable_surround` /
-`disable_surround`). The depth uses the codec's 3-bit width setting and does
-not itself enable surround or the DAP. The DAP must be powered, enabled, and
-routed to the desired output for the effect to be heard.
+`disable_surround`). Select mono or stereo with
+`set_surround_mode(SurroundMode::Mono)` or
+`set_surround_mode(SurroundMode::Stereo)`. The mode setting preserves the depth;
+the depth uses the codec's 3-bit width setting and does not itself enable
+surround or the DAP. The DAP must be powered, enabled, and routed to the desired
+output for the effect to be heard.
 
 ## Credits
 

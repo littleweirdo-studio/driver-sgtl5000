@@ -123,6 +123,83 @@ fn filter_types_match_state_variable_responses() {
 }
 
 #[test]
+fn shelf_coefficients_match_gain_for_both_slopes() {
+    let cutoff = 8_000;
+    for kind in [FilterType::LowShelf, FilterType::HighShelf] {
+        for (slope, sections) in [(LowPassSlope::Db12, 2), (LowPassSlope::Db24, 4)] {
+            for gain_db in -12..=12 {
+                let control = (((gain_db + 12) * 65_535 + 12) / 24) as u16;
+                let coefficients = shelf_coefficients(cutoff, control, kind, slope);
+                let shelf_frequency = if kind == FilterType::LowShelf {
+                    0.0
+                } else {
+                    0.5
+                };
+                let target_gain = 10.0_f64.powf(f64::from(gain_db) / 20.0);
+                let actual_gain = response(coefficients, shelf_frequency).powi(sections);
+                assert!((actual_gain / target_gain - 1.0).abs() < 0.001);
+                for frequency in [0.001, 0.03, 0.22] {
+                    let g = f64::from(cutoff) / f64::from(u16::MAX);
+                    let frequency_tangent = (std::f64::consts::PI * frequency).tan();
+                    let gain = 10.0_f64.powf(f64::from(gain_db) / (20.0 * f64::from(sections)));
+                    let numerator = match kind {
+                        FilterType::LowShelf => (gain * g).hypot(frequency_tangent),
+                        FilterType::HighShelf => g.hypot(gain * frequency_tangent),
+                        _ => unreachable!(),
+                    };
+                    let expected = (numerator / g.hypot(frequency_tangent)).powi(sections);
+                    let actual = response(coefficients, frequency).powi(sections);
+                    assert!(
+                        (actual - expected).abs() < 0.001 * expected,
+                        "{kind:?} {gain_db} dB at {frequency}: expected {expected}, got {actual}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shelf_extremes_fit_codec_coefficients_and_zero_cutoff_is_stable() {
+    for kind in [FilterType::LowShelf, FilterType::HighShelf] {
+        for slope in [LowPassSlope::Db12, LowPassSlope::Db24] {
+            for control in [0, u16::MAX / 2, u16::MAX] {
+                for cutoff in 0..=u16::MAX {
+                    let coefficients = shelf_coefficients(cutoff, control, kind, slope);
+                    assert!(
+                        coefficients
+                            .iter()
+                            .all(|&c| (-(1 << 19)..(1 << 19)).contains(&c))
+                    );
+                    assert!(i64::from(coefficients[3]) < BIQUAD_SCALE);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn configures_four_sections_for_a_24_db_shelf() {
+    let mut codec = SGTL5000::new(MockI2c::default());
+    run(codec.configure_filter_with_slope(
+        8_000,
+        u16::MAX,
+        FilterType::HighShelf,
+        LowPassSlope::Db24,
+    ))
+    .unwrap();
+    assert_eq!(codec.i2c.registers[&DAP_PEQ] & 7, 4);
+    for band in 0..4 {
+        assert!(
+            codec
+                .i2c
+                .writes
+                .contains(&(DAP_FILTER_COEF_ACCESS, 0x0100 | band))
+        );
+    }
+}
+
+#[test]
 fn quantized_coefficients_reject_zero_and_remain_stable_at_extremes() {
     assert_eq!(
         low_pass_coefficients(0, 0),
@@ -271,6 +348,11 @@ fn surround_controls_toggle_and_set_depth_without_changing_other_bits() {
     run(codec.disable_surround()).unwrap();
     assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa558);
     run(codec.set_surround_enabled(true)).unwrap();
+    assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa55b);
+
+    run(codec.set_surround_mode(SurroundMode::Mono)).unwrap();
+    assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa55a);
+    run(codec.set_surround_mode(SurroundMode::Stereo)).unwrap();
     assert_eq!(codec.i2c.registers[&DAP_SGTL_SURROUND], 0xa55b);
 
     run(codec.set_surround_depth(8)).unwrap();
