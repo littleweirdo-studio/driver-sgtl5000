@@ -85,7 +85,6 @@ pub mod registers {
     //				0x2 = Reserved
     //				0x3 = DAP
 
-
     pub const CHIP_ADCDAC_CTRL: u16 = 0x000E;
     pub const CHIP_DAC_VOL: u16 = 0x0010;
     pub const CHIP_PAD_STRENGTH: u16 = 0x0014;
@@ -151,6 +150,203 @@ pub enum HeadphoneInputSources {
     DAC = 0,
     LineIn = 1,
 }
+
+/// Signal feeding the digital audio processor (DAP).
+#[derive(Debug, Copy, Clone)]
+pub enum DapInput {
+    Adc,
+    I2s,
+}
+
+/// Signal feeding the DAC.
+#[derive(Debug, Copy, Clone)]
+pub enum DacInput {
+    Adc,
+    I2s,
+    Dap,
+}
+
+/// Signal feeding the I2S output.
+#[derive(Debug, Copy, Clone)]
+pub enum I2sOutput {
+    Adc,
+    I2s,
+    Dap,
+}
+
+/// Channel mode for SGTL5000 surround processing.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SurroundMode {
+    Mono = 0x02,
+    Stereo = 0x03,
+}
+
+/// A normalized filter cutoff could not be represented safely by the codec.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FilterParameterError {
+    ZeroCutoff,
+    Unrepresentable,
+}
+
+/// Filter response implemented by the SGTL5000 parametric equalizer.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum FilterType {
+    /// Attenuate frequencies above the cutoff.
+    LowPass,
+    /// Attenuate frequencies below the cutoff.
+    HighPass,
+    /// Pass frequencies around the cutoff and attenuate frequencies above and below.
+    BandPass,
+    /// Attenuate frequencies around the cutoff while passing frequencies above and below.
+    Notch,
+    /// Boost or cut frequencies below the cutoff.
+    LowShelf,
+    /// Boost or cut frequencies above the cutoff.
+    HighShelf,
+}
+
+/// Roll-off for an SGTL5000 filter response.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum LowPassSlope {
+    /// One biquad section, or two first-order shelf sections.
+    Db12,
+    /// Two cascaded biquad sections, or four first-order shelf sections.
+    Db24,
+}
+
+/// An error configuring a filter response.
+#[derive(Debug)]
+pub enum FilterError<E> {
+    Parameters(FilterParameterError),
+    I2c(E),
+}
+
+/// An error setting the DAC volume register.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DacVolumeError<E> {
+    /// Values below 0x3C are reserved by the codec.
+    ReservedValue,
+    I2c(E),
+}
+
+// The SGTL5000 doubles each signed Q1.19 coefficient in the biquad.
+const BIQUAD_SCALE: i64 = 1 << 18;
+
+fn rounded_div(numerator: i64, denominator: i64) -> i64 {
+    if numerator < 0 {
+        -((-numerator + denominator / 2) / denominator)
+    } else {
+        (numerator + denominator / 2) / denominator
+    }
+}
+
+fn filter_coefficients(
+    cutoff: u16,
+    resonance: u16,
+    filter_type: FilterType,
+) -> Result<[i32; 5], FilterParameterError> {
+    if cutoff == 0 {
+        return Err(FilterParameterError::ZeroCutoff);
+    }
+
+    // Match little_weirdo's normalized cutoff and quadratic resonance mapping.
+    let one = 1_i64 << 16;
+    let g = i64::from(cutoff) * one / i64::from(u16::MAX);
+    let r = i64::from(resonance) * one / i64::from(u16::MAX);
+    let q = one / 2 + ((one * 19 / 2) * ((r * r) >> 16) >> 16);
+    let damping = one * one / q;
+    let one_squared = one * one;
+    let g_squared = g * g;
+    let gd = g * damping;
+    let denominator = one_squared + g_squared + gd;
+
+    // Transfer functions of the fixed-point state-variable filter section,
+    // expressed in the codec's biquad form with positive feedback coefficients.
+    let numerator = match filter_type {
+        FilterType::LowPass => [g_squared, 2 * g_squared, g_squared],
+        FilterType::HighPass => [one_squared, -2 * one_squared, one_squared],
+        FilterType::BandPass => [g * one, 0, -g * one],
+        FilterType::Notch => [
+            one_squared + g_squared,
+            2 * (g_squared - one_squared),
+            one_squared + g_squared,
+        ],
+        FilterType::LowShelf | FilterType::HighShelf => {
+            unreachable!("shelf filters use shelf coefficients")
+        }
+    };
+    let [b0, b1, b2] = numerator.map(|value| rounded_div(value * BIQUAD_SCALE, denominator));
+    let a1 = rounded_div(2 * (one_squared - g_squared) * BIQUAD_SCALE, denominator);
+    let a2 = rounded_div(-(one_squared - gd + g_squared) * BIQUAD_SCALE, denominator);
+
+    // Reject unstable coefficients and inaccurate unity-DC responses.
+    let dc_denominator = BIQUAD_SCALE - a1 - a2;
+    let dc_numerator = b0 + b1 + b2;
+    let has_unity_dc = matches!(filter_type, FilterType::LowPass | FilterType::Notch);
+    if b0 == 0
+        || a1 + a2 >= BIQUAD_SCALE
+        || a2 - a1 >= BIQUAD_SCALE
+        || a2 <= -BIQUAD_SCALE
+        || (has_unity_dc && (dc_numerator - dc_denominator).abs() * 20 > dc_denominator)
+        || [b0, b1, a1, a2]
+            .iter()
+            .any(|&v| !(-(1 << 19)..(1 << 19)).contains(&v))
+        || !(-(1 << 19)..(1 << 19)).contains(&b2)
+    {
+        return Err(FilterParameterError::Unrepresentable);
+    }
+    Ok([b0 as i32, b1 as i32, b2 as i32, a1 as i32, a2 as i32])
+}
+
+const SHELF_GAIN_Q16: [u32; 25] = [
+    16462, 18471, 20724, 23253, 26090, 29274, 32846, 36854, 41350, 46396, 52057, 58409,
+    65536, 73533, 82505, 92572, 103868, 116541, 130762, 146717, 164619, 184706, 207243,
+    232531, 260904,
+];
+
+fn shelf_coefficients(
+    cutoff: u16,
+    control: u16,
+    filter_type: FilterType,
+    slope: LowPassSlope,
+) -> [i32; 5] {
+    let gain_index = (u32::from(control) * 24 + 32_767) / 65_535;
+    let gain = u64::from(SHELF_GAIN_Q16[gain_index as usize]);
+    let mut stage_gain = (gain << 16).isqrt();
+    if matches!(slope, LowPassSlope::Db24) {
+        stage_gain = (stage_gain << 16).isqrt();
+    }
+
+    if cutoff == 0 {
+        let b0 = match filter_type {
+            FilterType::LowShelf => BIQUAD_SCALE,
+            FilterType::HighShelf => rounded_div(stage_gain as i64 * BIQUAD_SCALE, 1 << 16),
+            _ => unreachable!("only shelf filters have shelf coefficients"),
+        };
+        return [b0 as i32, 0, 0, 0, 0];
+    }
+
+    let one = i64::from(u16::MAX) << 16;
+    let g = i64::from(cutoff) << 16;
+    let scaled_g = i64::from(cutoff) * stage_gain as i64;
+    let scaled_one = i64::from(u16::MAX) * stage_gain as i64;
+    let denominator = one + g;
+    let (b0, b1) = match filter_type {
+        FilterType::LowShelf => (one + scaled_g, scaled_g - one),
+        FilterType::HighShelf => (scaled_one + g, g - scaled_one),
+        _ => unreachable!("only shelf filters have shelf coefficients"),
+    };
+    [
+        rounded_div(b0 * BIQUAD_SCALE, denominator) as i32,
+        rounded_div(b1 * BIQUAD_SCALE, denominator) as i32,
+        0,
+        rounded_div((one - g) * BIQUAD_SCALE, denominator) as i32,
+        0,
+    ]
+}
+
+#[cfg(test)]
+mod tests;
 
 impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
     /// Create new builder with a default I2C address of 0x0A (normal configuration)
@@ -297,6 +493,181 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
         Ok(read_buffer)
     }
 
+    async fn modify_configuration(
+        &mut self,
+        register: u16,
+        mask: u16,
+        value: u16,
+    ) -> Result<(), I2C::Error> {
+        let current = u16::from_be_bytes(self.read_configuration(register).await?);
+        let updated = (current & !mask) | (value & mask);
+        let [upper, lower] = updated.to_be_bytes();
+        self.update_configuration(register, upper, lower).await?;
+        Ok(())
+    }
+
+    /// Power the DAP independently of its signal routing and processing enable.
+    pub async fn set_dap_powered(&mut self, powered: bool) -> Result<(), I2C::Error> {
+        self.modify_configuration(CHIP_DIG_POWER, 1 << 4, u16::from(powered) << 4)
+            .await
+    }
+
+    /// Enable or disable the DAP. A disabled DAP passes no audio.
+    pub async fn set_dap_enabled(&mut self, enabled: bool) -> Result<(), I2C::Error> {
+        self.modify_configuration(DAP_CONTROL, 1, u16::from(enabled))
+            .await
+    }
+
+    /// Select the DAP input without changing the other signal routes.
+    pub async fn set_dap_input(&mut self, input: DapInput) -> Result<(), I2C::Error> {
+        let value = match input {
+            DapInput::Adc => 0,
+            DapInput::I2s => 1,
+        };
+        self.modify_configuration(CHIP_SSS_CTRL, 0x00c0, value << 6)
+            .await
+    }
+
+    /// Select the DAC input without changing the other signal routes.
+    pub async fn set_dac_input(&mut self, input: DacInput) -> Result<(), I2C::Error> {
+        let value = match input {
+            DacInput::Adc => 0,
+            DacInput::I2s => 1,
+            DacInput::Dap => 3,
+        };
+        self.modify_configuration(CHIP_SSS_CTRL, 0x0030, value << 4)
+            .await
+    }
+
+    /// Select the I2S output source without changing the other signal routes.
+    pub async fn set_i2s_output(&mut self, output: I2sOutput) -> Result<(), I2C::Error> {
+        let value = match output {
+            I2sOutput::Adc => 0,
+            I2sOutput::I2s => 1,
+            I2sOutput::Dap => 3,
+        };
+        self.modify_configuration(CHIP_SSS_CTRL, 0x0003, value)
+            .await
+    }
+
+    /// Load a single 12 dB/octave low-pass section into PEQ band 0.
+    ///
+    /// `cutoff` and `resonance` are normalized 0..=65535 controls matching
+    /// little_weirdo, not Hz or Q. Cutoff 0 and configurations that cannot
+    /// be represented safely or within 5% of unity DC gain are rejected.
+    /// The effective cutoff depends on the sample rate; see the README. DAP
+    /// power must already be on.
+    ///
+    /// This replaces band 0 and selects one PEQ section, but does not enable
+    /// PEQ, the DAP, or change routing. Other previously enabled PEQ bands
+    /// are no longer active. Reconfiguration can cause an audible transient;
+    /// mute or bypass the output first. An I2C error can leave the filter
+    /// partially configured; retry before enabling it.
+    pub async fn configure_low_pass(
+        &mut self,
+        cutoff: u16,
+        resonance: u16,
+    ) -> Result<(), FilterError<I2C::Error>> {
+        self.configure_low_pass_with_slope(cutoff, resonance, LowPassSlope::Db12)
+            .await
+    }
+
+    /// Configure a 12 or 24 dB/octave low-pass filter using one or two
+    /// cascaded, identical PEQ biquad sections.
+    ///
+    /// This configures PEQ bands starting at band 0 and selects only those
+    /// bands. It does not enable PEQ, the DAP, or change routing.
+    pub async fn configure_low_pass_with_slope(
+        &mut self,
+        cutoff: u16,
+        resonance: u16,
+        slope: LowPassSlope,
+    ) -> Result<(), FilterError<I2C::Error>> {
+        self.configure_filter_with_slope(cutoff, resonance, FilterType::LowPass, slope)
+            .await
+    }
+
+    /// Configure a low-pass, high-pass, band-pass, notch, or shelf filter.
+    ///
+    /// The cutoff and resonance use the normalized 0..=65535 controls from
+    /// little_weirdo. The selected response uses one section at 12 dB/octave
+    /// or two cascaded identical sections at 24 dB/octave. For shelf filters,
+    /// `resonance` selects gain from -12 dB to +12 dB, in 1 dB steps.
+    /// Shelves use two or four first-order sections, respectively, with the
+    /// gain distributed across them.
+    ///
+    /// DAP power must already be on. This replaces PEQ bands starting at band
+    /// 0 and selects only those sections; it does not enable PEQ or change
+    /// routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FilterError::Parameters`] for zero or unrepresentable
+    /// coefficients and [`FilterError::I2c`] when an I2C operation fails.
+    pub async fn configure_filter_with_slope(
+        &mut self,
+        cutoff: u16,
+        resonance: u16,
+        filter_type: FilterType,
+        slope: LowPassSlope,
+    ) -> Result<(), FilterError<I2C::Error>> {
+        let shelf = matches!(filter_type, FilterType::LowShelf | FilterType::HighShelf);
+        let coefficients = if shelf {
+            shelf_coefficients(cutoff, resonance, filter_type, slope)
+        } else {
+            filter_coefficients(cutoff, resonance, filter_type).map_err(FilterError::Parameters)?
+        };
+        let sections: u8 = match (shelf, slope) {
+            (false, LowPassSlope::Db12) => 1,
+            (false, LowPassSlope::Db24) | (true, LowPassSlope::Db12) => 2,
+            (true, LowPassSlope::Db24) => 4,
+        };
+        for band in 0..sections {
+            self.write_filter_section(coefficients, band).await?;
+        }
+        self.modify_configuration(DAP_PEQ, 0x0007, u16::from(sections))
+            .await
+            .map_err(FilterError::I2c)
+    }
+
+    async fn write_filter_section(
+        &mut self,
+        coefficients: [i32; 5],
+        band: u8,
+    ) -> Result<(), FilterError<I2C::Error>> {
+        self.modify_configuration(DAP_FILTER_COEF_ACCESS, 0x000f, u16::from(band))
+            .await
+            .map_err(FilterError::I2c)?;
+        let registers = [
+            (DAP_COEF_WR_B0_MSB, DAP_COEF_WR_B0_LSB),
+            (DAP_COEF_WR_B1_MSB, DAP_COEF_WR_B1_LSB),
+            (DAP_COEF_WR_B2_MSB, DAP_COEF_WR_B2_LSB),
+            (DAP_COEF_WR_A1_MSB, DAP_COEF_WR_A1_LSB),
+            (DAP_COEF_WR_A2_MSB, DAP_COEF_WR_A2_LSB),
+        ];
+        for (coefficient, (msb, lsb)) in coefficients.into_iter().zip(registers) {
+            let bits = (coefficient as u32) & 0x000f_ffff;
+            let [upper, lower] = ((bits >> 4) as u16).to_be_bytes();
+            self.update_configuration(msb, upper, lower)
+                .await
+                .map_err(FilterError::I2c)?;
+            self.update_configuration(lsb, 0, (bits & 0xf) as u8)
+                .await
+                .map_err(FilterError::I2c)?;
+        }
+        self.update_configuration(DAP_FILTER_COEF_ACCESS, 0x01, band)
+            .await
+            .map_err(FilterError::I2c)?;
+        Ok(())
+    }
+
+    /// Enable PEQ or bypass the EQ stage without changing routing or DAP power.
+    /// Enabling PEQ replaces any selected tone-control or graphic-EQ mode.
+    pub async fn set_parametric_eq_enabled(&mut self, enabled: bool) -> Result<(), I2C::Error> {
+        self.modify_configuration(DAP_AUDIO_EQ, 0x0003, u16::from(enabled))
+            .await
+    }
+
     fn set_configuration_bit(&mut self, configuration: &mut [u8; 2], position: u8, value: bool) {
         if value {
             if position < 8 {
@@ -309,6 +680,21 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
         } else {
             configuration[1] &= !(1 << (position - 8));
         }
+    }
+
+    /// Set both DAC channels to the same raw volume register value.
+    ///
+    /// 0x3C is 0 dB, 0xF0 is -90 dB, and 0xFC through 0xFF mute the
+    /// channels. Values below 0x3C are reserved. This does not change the
+    /// separate DAC mute bits in CHIP_ADCDAC_CTRL.
+    pub async fn dac_volume(&mut self, value: u8) -> Result<(), DacVolumeError<I2C::Error>> {
+        if value < 0x3C {
+            return Err(DacVolumeError::ReservedValue);
+        }
+        self.update_configuration(CHIP_DAC_VOL, value, value)
+            .await
+            .map_err(DacVolumeError::I2c)?;
+        Ok(())
     }
 
     /// volume 0 --> 127
@@ -361,7 +747,6 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
         Ok(true)
     }
 
-
     pub async fn select_adc_input(&mut self, input: AdcInputSources) -> Result<bool, I2C::Error> {
         self.modify_configuration_bit(
             CHIP_ANA_CTRL,
@@ -405,7 +790,7 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
         // I2S_IN --> DAP = 0x01_xx_xx_xx
         // ADC --> DAP (MIX) = (upper) 0bxx_xx_xx_00
 
-        // 
+        //
         self.update_configuration(CHIP_SSS_CTRL, 0b00_00_00_00, 0b01_11_00_11)
             .await?;
         self.update_configuration(DAP_CONTROL, 0x00, 0b00_0_0_000_1)
@@ -437,7 +822,33 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
     }
 
     pub async fn enable_surround(&mut self) -> Result<bool, I2C::Error> {
-        self.update_configuration(DAP_SGTL_SURROUND, 0b0000_0000, 0b0111_0011)
+        self.set_surround_enabled(true).await
+    }
+
+    pub async fn disable_surround(&mut self) -> Result<bool, I2C::Error> {
+        self.set_surround_enabled(false).await
+    }
+
+    /// Enable or disable SGTL5000 surround processing without changing its depth.
+    pub async fn set_surround_enabled(&mut self, enabled: bool) -> Result<bool, I2C::Error> {
+        self.modify_configuration(DAP_SGTL_SURROUND, 0x0003, if enabled { 0x0003 } else { 0 })
+            .await?;
+        Ok(true)
+    }
+
+    /// Select mono or stereo surround processing without changing its depth.
+    pub async fn set_surround_mode(&mut self, mode: SurroundMode) -> Result<bool, I2C::Error> {
+        self.modify_configuration(DAP_SGTL_SURROUND, 0x0003, mode as u16)
+            .await?;
+        Ok(true)
+    }
+
+    /// Set surround depth using the codec's 3-bit width value (0..=7).
+    ///
+    /// This does not enable surround processing or change other surround
+    /// settings. Values above 7 wrap to the corresponding 3-bit value.
+    pub async fn set_surround_depth(&mut self, depth: u8) -> Result<bool, I2C::Error> {
+        self.modify_configuration(DAP_SGTL_SURROUND, 0x0070, u16::from(depth & 0x07) << 4)
             .await?;
         Ok(true)
     }

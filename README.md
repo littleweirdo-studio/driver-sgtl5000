@@ -26,6 +26,106 @@ In the example folder you find two ESP32 examples:
 1. loopback test (listen to input and stream it to the output).
 2. play a wav-file continuously.
 
+## Tests
+
+Run the library unit tests on an {target} with (e.g. aarch64-apple-darwin):
+
+```sh
+cargo +stable test --lib --target {target}
+```
+
+ESP32-only development dependencies and linker flags are scoped to the Xtensa
+target, so they are not built or applied for host tests.
+
+## DAC volume
+
+Use `codec.dac_volume(value).await?` to set both DAC channels to the same raw
+register value. `0x3C` is 0 dB, `0xF0` is -90 dB, and `0xFC` through `0xFF`
+mute the channels. Values below `0x3C` are reserved and return an error without
+writing to the codec. The separate DAC mute bits are not changed.
+
+## DAP filters
+
+The codec can apply low-pass, high-pass, band-pass, notch, low-shelf, and
+high-shelf responses in its digital audio processor (DAP). Each response
+supports 12 or 24 dB slope choices. Coefficients are calculated
+with integer arithmetic, and the codec filters the audio. The `cutoff` and
+`resonance` inputs are normalized `u16` controls compatible with little_weirdo,
+not Hz and Q:
+
+- `g = cutoff / 65535`, with natural frequency `sample_rate * atan(g) / π`.
+  The maximum is one quarter of the sample rate (11,025 Hz at 44.1 kHz).
+- Resonance maps quadratically from Q = 0.5 to Q = 10. A high Q can produce
+  significant gain and clipping. The natural frequency is not necessarily the
+  -3 dB frequency when Q changes.
+- For shelves, `resonance` instead selects -12 to +12 dB gain in 1 dB steps
+  using the same normalized mapping as little_weirdo. The 12/24 slope choices
+  use two/four first-order sections, preserving the total shelf gain. At zero
+  cutoff, low shelf is unity and high shelf is constant gain. Codec coefficient
+  quantization limits accuracy at very low nonzero cutoffs.
+- For the other responses, zero cutoff, unstable settings, and coefficients
+  outside the codec's 20-bit range return a parameter error. Low-pass and notch responses are also
+  rejected if quantization changes their unity DC gain by more than 5%.
+
+The following example assumes the codec has already been initialized and
+powered up, with I2S and the analog output configured. The caller chooses the
+routing explicitly; configuring the filter alone does not route or enable DAP.
+
+```rust
+use driver_sgtl5000::{DacInput, DapInput, FilterError, SGTL5000};
+use embedded_hal_async::i2c::I2c;
+
+async fn enable_playback_filter<I: I2c>(
+    codec: &mut SGTL5000<I>,
+) -> Result<(), FilterError<I::Error>> {
+    codec.set_dap_powered(true).await.map_err(FilterError::I2c)?;
+    codec.configure_low_pass(8_000, 32_000).await?;
+    codec.set_parametric_eq_enabled(true).await.map_err(FilterError::I2c)?;
+    codec.set_dap_input(DapInput::I2s).await.map_err(FilterError::I2c)?;
+    codec.set_dap_enabled(true).await.map_err(FilterError::I2c)?;
+    codec.set_dac_input(DacInput::Dap).await.map_err(FilterError::I2c)?;
+    Ok(())
+}
+```
+
+Use `configure_low_pass_with_slope(cutoff, resonance, LowPassSlope::Db24)` to
+select the 24 dB slope; `configure_low_pass` remains the 12 dB convenience
+method for low-pass filtering. Use `configure_filter_with_slope` to select
+another response:
+
+```rust
+use driver_sgtl5000::{FilterType, LowPassSlope};
+
+codec
+    .configure_filter_with_slope(
+        8_000,
+        32_000,
+        FilterType::Notch,
+        LowPassSlope::Db24,
+    )
+    .await?;
+```
+
+These methods replace PEQ bands starting at 0 and select up to four sections.
+Use `set_parametric_eq_enabled(false)` to bypass the EQ while leaving the DAP
+and routing active. For other routes, use `set_dap_input`, `set_dac_input`,
+and `set_i2s_output`. A disabled DAP passes no audio. Enabling PEQ replaces
+any selected tone or graphic EQ mode. Mute or bypass before changing
+coefficients to avoid transients. An I2C error may leave a partial
+configuration: retry successfully before enabling the filter.
+
+## Surround
+
+Surround processing is controlled separately from DAP power, enable, and
+routing. Set its depth with `set_surround_depth(0..=7)`, then turn it on or off
+with `set_surround_enabled(true/false)` (or `enable_surround` /
+`disable_surround`). Select mono or stereo with
+`set_surround_mode(SurroundMode::Mono)` or
+`set_surround_mode(SurroundMode::Stereo)`. The mode setting preserves the depth;
+the depth uses the codec's 3-bit width setting and does not itself enable
+surround or the DAP. The DAP must be powered, enabled, and routed to the desired
+output for the effect to be heard.
+
 ## Credits
 
 - Inspiration is taken from the teensy implementation of the SGTL5000 driver.
