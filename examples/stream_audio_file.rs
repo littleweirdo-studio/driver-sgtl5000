@@ -13,6 +13,7 @@ use embassy_time::{Duration, Timer};
 use esp_alloc::heap_allocator;
 use esp_backtrace as _;
 use esp_hal::i2c::master::{Config, I2c};
+use esp_hal::peripherals::{FROM_CPU_INTR0, FROM_CPU_INTR1};
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::{
     clock::CpuClock,
@@ -21,11 +22,11 @@ use esp_hal::{
 };
 use esp_println::println;
 esp_bootloader_esp_idf::esp_app_desc!();
+use esp_hal::dma_rx_stream_buffer;
 use esp_hal::i2s::master::Channels;
 use esp_hal::time::Rate;
 use esp_hal::{
     delay::Delay,
-    dma_circular_buffers,
     gpio::NoPin,
     i2s::master::{DataFormat, I2s},
     xtensa_lx_rt::entry,
@@ -42,16 +43,15 @@ async fn main(spawner: Spawner) {
     let peripherals = esp_hal::init(config);
     let timg0 = TimerGroup::new(peripherals.TIMG0);
 
-    esp_rtos::start(timg0.timer0);
+    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
-    let (rx_buffer, rx_descriptors, tx_buffer, tx_descriptors) =
-        dma_circular_buffers!(0, BUFFER_SIZE);
+    let tx_buffer = esp_hal::dma_tx_stream_buffer!(BUFFER_SIZE, AMOUNT_OF_SAMPLES_BUFFERING);
 
     let dma_channel = peripherals.DMA_CH0;
     let mut i2s = I2s::new(
         peripherals.I2S0,
         dma_channel,
-        esp_hal::i2s::master::Config::new_tdm_philips()
+        esp_hal::i2s::master::TdmConfig::new_tdm_philips()
             .with_sample_rate(Rate::from_hz(44100))
             .with_data_format(DataFormat::Data16Channel16)
             .with_channels(Channels::STEREO),
@@ -65,7 +65,7 @@ async fn main(spawner: Spawner) {
         .with_bclk(peripherals.GPIO40)
         .with_ws(peripherals.GPIO41)
         .with_dout(peripherals.GPIO38)
-        .build(tx_descriptors);
+        .build();
 
     let mut config = Config::default();
     let mut i2c = I2c::new(peripherals.I2C0, config)
@@ -98,17 +98,19 @@ async fn main(spawner: Spawner) {
         sgtl500.headphone_volume(30).await
     );
 
-    sgtl500.disable_audio_processing().await;
+    sgtl500.enable_audio_processing().await;
     // sgtl500.enable_bass_enhance();
 
     let audio_sample = include_bytes!("sample.raw");
 
     let mut counter = 0;
-    let mut transfer = i2s_tx.write_dma_circular_async(tx_buffer).unwrap();
+    let mut transfer = i2s_tx.write(tx_buffer).unwrap();
 
     loop {
-        let result = transfer
-            .push_with(|buffer| {
+        let _waiting = transfer.wait_for_available_async().await;
+        let avail = transfer.available_bytes();
+        if avail > 0 {
+            transfer.push_with(|buffer| {
                 for i in 0..(buffer.len() / 4) {
                     // left
                     buffer[i * 4] = audio_sample[counter * 2];
@@ -122,11 +124,8 @@ async fn main(spawner: Spawner) {
                     }
                 }
                 buffer.len()
-            })
-            .await;
-        match result {
-            Ok(e) => {}
-            Err(e) => println!("error = {:?}", e),
+            });
         }
+     
     }
 }
