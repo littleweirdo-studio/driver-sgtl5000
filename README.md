@@ -114,6 +114,19 @@ any selected tone or graphic EQ mode. Mute or bypass before changing
 coefficients to avoid transients. An I2C error may leave a partial
 configuration: retry successfully before enabling the filter.
 
+For DAP mixing, select the second source with `set_dap_mixer_input` and enable
+it with `set_dap_mixer_enabled`; these preserve the other routing and DAP
+control bits. Set the mixer channel level separately. Use
+`set_i2s_sclk_32fs(true)` when the codec's I2S bit clock is 32 times the
+sample rate, or `false` for 64 times the sample rate.
+
+Microphone preamp gain uses the documented 0, 20, 30, and 40 dB steps.
+`configure_microphone` configures the bias and gain; `set_microphone_preamp_gain`
+preserves the current bias. `set_adc_gain` controls both ADC channels in 1.5 dB
+steps from 0 to 15 and rejects out-of-range values. `set_microphone_bias_voltage`
+selects the nominal 1.25–3.00 V bias in 0.25 V steps without changing the bias
+resistor or preamp gain; the achievable voltage depends on the supply.
+
 ## Surround
 
 Surround processing is controlled separately from DAP power, enable, and

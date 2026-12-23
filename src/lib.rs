@@ -151,6 +151,37 @@ pub enum HeadphoneInputSources {
     LineIn = 1,
 }
 
+/// SGTL5000 microphone preamplifier gain.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u16)]
+pub enum MicrophoneGain {
+    Db0 = 0,
+    Db20 = 1,
+    Db30 = 2,
+    Db40 = 3,
+}
+
+/// Nominal microphone bias voltage, in 250 mV steps.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MicrophoneBiasVoltage {
+    V1_25 = 0,
+    V1_50 = 1,
+    V1_75 = 2,
+    V2_00 = 3,
+    V2_25 = 4,
+    V2_50 = 5,
+    V2_75 = 6,
+    V3_00 = 7,
+}
+
+/// Invalid input gain or an I2C error while applying it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InputGainError<E> {
+    InvalidValue,
+    I2c(E),
+}
+
 /// Signal feeding the digital audio processor (DAP).
 #[derive(Debug, Copy, Clone)]
 pub enum DapInput {
@@ -470,7 +501,7 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
         position: u8,
         value: bool,
     ) -> Result<bool, I2C::Error> {
-        let mut analog_control_configuration = self.read_configuration(register).await.unwrap();
+        let mut analog_control_configuration = self.read_configuration(register).await?;
         self.set_configuration_bit(&mut analog_control_configuration, position, value);
         self.update_configuration(
             register,
@@ -525,6 +556,28 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
             DapInput::I2s => 1,
         };
         self.modify_configuration(CHIP_SSS_CTRL, 0x00c0, value << 6)
+            .await
+    }
+
+    /// Select the source of the DAP mixer input.
+    pub async fn set_dap_mixer_input(&mut self, input: DapInput) -> Result<(), I2C::Error> {
+        let value = match input {
+            DapInput::Adc => 0,
+            DapInput::I2s => 1,
+        };
+        self.modify_configuration(CHIP_SSS_CTRL, 0x0300, value << 8)
+            .await
+    }
+
+    /// Enable or disable the DAP mixer without changing the DAP enable.
+    pub async fn set_dap_mixer_enabled(&mut self, enabled: bool) -> Result<(), I2C::Error> {
+        self.modify_configuration(DAP_CONTROL, 1 << 4, u16::from(enabled) << 4)
+            .await
+    }
+
+    /// Select a 32-Fs I2S bit clock instead of a 64-Fs bit clock.
+    pub async fn set_i2s_sclk_32fs(&mut self, enabled: bool) -> Result<(), I2C::Error> {
+        self.modify_configuration(CHIP_I2S_CTRL, 1 << 8, u16::from(enabled) << 8)
             .await
     }
 
@@ -769,19 +822,62 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
         Ok(true)
     }
 
-    // 0, 10, 20, 30 DB (0, 10, 100, 1000 x amplification)
-    pub async fn set_microphone_gain(&mut self, db: u8) -> Result<bool, I2C::Error> {
-        let mut _set_db_level = 0x0;
-        if db <= 30 {
-            _set_db_level = db / 10;
-        }
-
-        //fixed bias resistor = 2KOhm, ,biasvolt = 3v, variable pre-gain.
-        //// mic on board =   self.update_configuration(CHIP_MIC_CTRL,0b00_00_00_11 , 0b00_10_00_10).await;
-        //self.update_configuration(CHIP_MIC_CTRL,0b00_00_00_11 , 0b00_10_00_10).await;
-        self.update_configuration(CHIP_MIC_CTRL, 0b00_00_00_11, 0b00_10_00_10)
-            .await?;
+    /// Configure the existing microphone bias and a preamp gain of 0, 20, 30, or 40 dB.
+    ///
+    /// Returns [`InputGainError::InvalidValue`] for other gains or
+    /// [`InputGainError::I2c`] when configuration fails.
+    pub async fn set_microphone_gain(&mut self, db: u8) -> Result<bool, InputGainError<I2C::Error>> {
+        let gain = match db {
+            0 => MicrophoneGain::Db0,
+            20 => MicrophoneGain::Db20,
+            30 => MicrophoneGain::Db30,
+            40 => MicrophoneGain::Db40,
+            _ => return Err(InputGainError::InvalidValue),
+        };
+        self.configure_microphone(gain)
+            .await
+            .map_err(InputGainError::I2c)?;
         Ok(true)
+    }
+
+    /// Configure the existing microphone bias and the selected preamplifier gain.
+    pub async fn configure_microphone(&mut self, gain: MicrophoneGain) -> Result<(), I2C::Error> {
+        self.modify_configuration(CHIP_MIC_CTRL, 0x0373, 0x0320 | gain as u16)
+            .await
+    }
+
+    /// Change the microphone preamplifier gain without changing microphone bias.
+    pub async fn set_microphone_preamp_gain(
+        &mut self,
+        gain: MicrophoneGain,
+    ) -> Result<(), I2C::Error> {
+        self.modify_configuration(CHIP_MIC_CTRL, 0x0003, gain as u16)
+            .await
+    }
+
+    /// Set the nominal microphone bias voltage without changing its resistor or preamp gain.
+    ///
+    /// Returns the I2C error if the register read or write fails.
+    pub async fn set_microphone_bias_voltage(
+        &mut self,
+        voltage: MicrophoneBiasVoltage,
+    ) -> Result<(), I2C::Error> {
+        self.modify_configuration(CHIP_MIC_CTRL, 0x0070, u16::from(voltage as u8) << 4)
+            .await
+    }
+
+    /// Set both ADC channel gains in 1.5 dB steps from 0 through 15.
+    ///
+    /// Returns [`InputGainError::InvalidValue`] for an out-of-range step or
+    /// [`InputGainError::I2c`] when configuration fails.
+    pub async fn set_adc_gain(&mut self, step: u8) -> Result<(), InputGainError<I2C::Error>> {
+        if step > 15 {
+            return Err(InputGainError::InvalidValue);
+        }
+        let value = u16::from(step) * 0x11;
+        self.modify_configuration(CHIP_ANA_ADC_CTRL, 0x00ff, value)
+            .await
+            .map_err(InputGainError::I2c)
     }
 
     pub async fn enable_audio_processing(&mut self) -> Result<bool, I2C::Error> {

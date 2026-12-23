@@ -298,6 +298,110 @@ fn dap_controls_preserve_unrelated_bits_and_support_bypass() {
 }
 
 #[test]
+fn mixer_and_i2s_clock_controls_preserve_other_settings() {
+    let mut mock = MockI2c::default();
+    mock.registers.insert(CHIP_SSS_CTRL, 0xa57f);
+    mock.registers.insert(DAP_CONTROL, 0x0081);
+    mock.registers.insert(CHIP_I2S_CTRL, 0x0030);
+    let mut codec = SGTL5000::new(mock);
+
+    run(codec.set_dap_mixer_input(DapInput::Adc)).unwrap();
+    run(codec.set_dap_mixer_enabled(true)).unwrap();
+    run(codec.set_i2s_sclk_32fs(true)).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_SSS_CTRL], 0xa47f);
+    assert_eq!(codec.i2c.registers[&DAP_CONTROL], 0x0091);
+    assert_eq!(codec.i2c.registers[&CHIP_I2S_CTRL], 0x0130);
+
+    run(codec.set_dap_mixer_input(DapInput::I2s)).unwrap();
+    run(codec.set_dap_mixer_enabled(false)).unwrap();
+    run(codec.set_i2s_sclk_32fs(false)).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_SSS_CTRL], 0xa57f);
+    assert_eq!(codec.i2c.registers[&DAP_CONTROL], 0x0081);
+    assert_eq!(codec.i2c.registers[&CHIP_I2S_CTRL], 0x0030);
+}
+
+#[test]
+fn mixer_control_propagates_i2c_errors() {
+    let mut mock = MockI2c::default();
+    mock.fail_on = Some(2);
+    let mut codec = SGTL5000::new(mock);
+    assert_eq!(run(codec.set_dap_mixer_enabled(true)), Err(ErrorKind::Bus));
+}
+
+#[test]
+fn microphone_selection_propagates_i2c_read_errors() {
+    let mut mock = MockI2c::default();
+    mock.fail_on = Some(1);
+    let mut codec = SGTL5000::new(mock);
+    assert_eq!(
+        run(codec.select_adc_input(AdcInputSources::Microphone)),
+        Err(ErrorKind::Bus)
+    );
+}
+
+#[test]
+fn microphone_gain_uses_documented_steps_and_preserves_bias() {
+    let mut mock = MockI2c::default();
+    mock.registers.insert(CHIP_MIC_CTRL, 0x8324);
+    let mut codec = SGTL5000::new(mock);
+    for (gain, expected) in [
+        (MicrophoneGain::Db0, 0x8324),
+        (MicrophoneGain::Db20, 0x8325),
+        (MicrophoneGain::Db30, 0x8326),
+        (MicrophoneGain::Db40, 0x8327),
+    ] {
+        run(codec.set_microphone_preamp_gain(gain)).unwrap();
+        assert_eq!(codec.i2c.registers[&CHIP_MIC_CTRL], expected);
+    }
+    run(codec.set_microphone_gain(20)).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_MIC_CTRL], 0x8325);
+    let calls = codec.i2c.calls;
+    assert_eq!(run(codec.set_microphone_gain(10)), Err(InputGainError::InvalidValue));
+    assert_eq!(codec.i2c.calls, calls);
+}
+
+#[test]
+fn microphone_bias_voltage_preserves_resistor_gain_and_other_bits() {
+    let mut mock = MockI2c::default();
+    mock.registers.insert(CHIP_MIC_CTRL, 0x8303);
+    let mut codec = SGTL5000::new(mock);
+    for (voltage, expected) in [
+        (MicrophoneBiasVoltage::V1_25, 0x8303),
+        (MicrophoneBiasVoltage::V1_50, 0x8313),
+        (MicrophoneBiasVoltage::V1_75, 0x8323),
+        (MicrophoneBiasVoltage::V2_00, 0x8333),
+        (MicrophoneBiasVoltage::V2_25, 0x8343),
+        (MicrophoneBiasVoltage::V2_50, 0x8353),
+        (MicrophoneBiasVoltage::V2_75, 0x8363),
+        (MicrophoneBiasVoltage::V3_00, 0x8373),
+    ] {
+        run(codec.set_microphone_bias_voltage(voltage)).unwrap();
+        assert_eq!(codec.i2c.registers[&CHIP_MIC_CTRL], expected);
+    }
+    for offset in [1, 2] {
+        codec.i2c.fail_on = Some(codec.i2c.calls + offset);
+        assert_eq!(
+            run(codec.set_microphone_bias_voltage(MicrophoneBiasVoltage::V1_25)),
+            Err(ErrorKind::Bus)
+        );
+    }
+}
+
+#[test]
+fn adc_gain_preserves_attenuation_and_rejects_invalid_values() {
+    let mut mock = MockI2c::default();
+    mock.registers.insert(CHIP_ANA_ADC_CTRL, 0x8100);
+    let mut codec = SGTL5000::new(mock);
+    for (step, expected) in [(0, 0x8100), (10, 0x81aa), (15, 0x81ff)] {
+        run(codec.set_adc_gain(step)).unwrap();
+        assert_eq!(codec.i2c.registers[&CHIP_ANA_ADC_CTRL], expected);
+    }
+    assert_eq!(run(codec.set_adc_gain(16)), Err(InputGainError::InvalidValue));
+    codec.i2c.fail_on = Some(codec.i2c.calls + 1);
+    assert_eq!(run(codec.set_adc_gain(1)), Err(InputGainError::I2c(ErrorKind::Bus)));
+}
+
+#[test]
 fn dac_volume_writes_both_channels_without_changing_mute_bits() {
     let mut mock = MockI2c::default();
     mock.registers.insert(CHIP_ADCDAC_CTRL, 0x030c);
