@@ -460,8 +460,8 @@ impl<I2C: embedded_hal_async::i2c::I2c> SGTL5000<I2C> {
         self.update_configuration(CHIP_ANA_HP_CTRL, 0x7F, 0x7F)
             .await?;
 
-        // enable analog with ZCD
-        self.update_configuration(CHIP_ANA_CTRL, 0b0000_0000, 0b0000_0010)
+        // Unmute the analogue paths while retaining both zero-cross detectors.
+        self.modify_configuration(CHIP_ANA_CTRL, 0x0133, 0x0022)
             .await?;
 
         self.init_clock_and_i2s().await?;

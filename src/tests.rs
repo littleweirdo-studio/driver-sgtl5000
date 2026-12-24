@@ -76,6 +76,14 @@ fn run<F: Future>(future: F) -> F::Output {
     }
 }
 
+#[test]
+fn initialization_keeps_both_zero_cross_detectors_enabled() {
+    let mut codec = SGTL5000::new(MockI2c::default());
+    run(codec.init()).unwrap();
+    run(codec.power_up()).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_ANA_CTRL] & 0x0137, 0x0022);
+}
+
 fn response(coefficients: [i32; 5], frequency: f64) -> f64 {
     let [b0, b1, b2, a1, a2] = coefficients.map(|c| f64::from(c) / BIQUAD_SCALE as f64);
     let w = 2.0 * std::f64::consts::PI * frequency;
