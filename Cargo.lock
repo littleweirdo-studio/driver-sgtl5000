@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "driver_sgtl5000"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "embassy-executor",
  "embassy-futures",

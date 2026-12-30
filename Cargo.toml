@@ -1,6 +1,6 @@
 [package]
 name = "driver_sgtl5000"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["Daniël <daniel@hi-squeaky-things.nl>"]
 description = "A Rust #no-std optimized wave table synthesizer for embedded devices."
