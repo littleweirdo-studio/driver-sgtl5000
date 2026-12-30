@@ -1,49 +1,28 @@
 #![no_std]
 #![no_main]
 
-use core::num;
-
 use driver_sgtl5000::SGTL5000;
 use embassy_executor::Spawner;
-use embassy_sync::{
-    blocking_mutex::raw::CriticalSectionRawMutex, channel::Channel, pubsub::PubSubChannel,
-    watch::Watch,
-};
-use embassy_time::{Duration, Timer};
-use esp_alloc::heap_allocator;
 use esp_backtrace as _;
 use esp_hal::i2c::master::{Config, I2c};
-use esp_hal::peripherals::{FROM_CPU_INTR0, FROM_CPU_INTR1};
+use esp_hal::i2s::master::Channels;
+use esp_hal::i2s::master::{DataFormat, I2s};
+use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
-use esp_hal::{
-    clock::CpuClock,
-    ram,
-    system::{Cpu, CpuControl, Stack},
-};
 use esp_println::println;
 esp_bootloader_esp_idf::esp_app_desc!();
-use esp_hal::dma_rx_stream_buffer;
-use esp_hal::i2s::master::Channels;
-use esp_hal::time::Rate;
-use esp_hal::{
-    delay::Delay,
-    gpio::NoPin,
-    i2s::master::{DataFormat, I2s},
-    xtensa_lx_rt::entry,
-};
 
 #[esp_rtos::main]
-async fn main(spawner: Spawner) {
-    const SAMPLE_RATE: u32 = 44100;
+async fn main(_spawner: Spawner) {
     const AMOUNT_OF_SAMPLES_BUFFERING: usize = 1024;
     const BUFFER_SIZE: usize = 4 * AMOUNT_OF_SAMPLES_BUFFERING;
 
     // init CPU
-    let mut config = esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::_240MHz);
+    let config = esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::_240MHz);
     let peripherals = esp_hal::init(config);
     let timg0 = TimerGroup::new(peripherals.TIMG0);
 
-    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+    esp_rtos::start(timg0.timer0);
 
     let tx_buffer = esp_hal::dma_tx_stream_buffer!(BUFFER_SIZE, AMOUNT_OF_SAMPLES_BUFFERING);
 
@@ -60,15 +39,15 @@ async fn main(spawner: Spawner) {
     .into_async();
     i2s = i2s.with_mclk(peripherals.GPIO42);
 
-    let mut i2s_tx = i2s
+    let i2s_tx = i2s
         .i2s_tx
         .with_bclk(peripherals.GPIO40)
         .with_ws(peripherals.GPIO41)
         .with_dout(peripherals.GPIO38)
         .build();
 
-    let mut config = Config::default();
-    let mut i2c = I2c::new(peripherals.I2C0, config)
+    let config = Config::default();
+    let i2c = I2c::new(peripherals.I2C0, config)
         .unwrap()
         .with_sda(peripherals.GPIO47)
         .with_scl(peripherals.GPIO48)
@@ -98,7 +77,7 @@ async fn main(spawner: Spawner) {
         sgtl500.headphone_volume(30).await
     );
 
-    sgtl500.enable_audio_processing().await;
+    let _ = sgtl500.enable_audio_processing().await;
     // sgtl500.enable_bass_enhance();
 
     let audio_sample = include_bytes!("sample.raw");
@@ -126,6 +105,5 @@ async fn main(spawner: Spawner) {
                 buffer.len()
             });
         }
-     
     }
 }
