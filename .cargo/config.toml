@@ -3,6 +3,9 @@ runner = "espflash flash --monitor"
 rustflags = [
   "-C", "link-arg=-Tlinkall.x",
   "-C", "link-arg=-nostartfiles",
+  # Work around an upstream esp-bootloader-esp-idf 0.7.0 linker-script issue
+  # (fixed in esp-rs/esp-hal#7104) that marks the .rotext_dummy section writable.
+  "-C", "link-arg=-Wl,--no-warn-rwx-segments",
 ]
 
 [env]
