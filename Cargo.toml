@@ -2,10 +2,10 @@
 name = "driver_sgtl5000"
 version = "0.3.0"
 edition = "2021"
-authors = ["Daniël <daniel@hi-squeaky-things.nl>"]
+authors = ["Daniël <daniel@https://www.littleweirdo.nl/>"]
 description = "A Rust #no-std optimized wave table synthesizer for embedded devices."
 license = "MIT"
-repository = "https://github.com/hi-squeaky-things/driver-sgtl5000"
+repository = "https://github.com/littleweirdo-studio/driver-sgtl5000"
 keywords = ["no-std", "i2s", "driver", "sgtl5000"]
 categories = ["embedded"]
 

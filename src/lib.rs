@@ -4,31 +4,122 @@
 //!
 //! Example usage:
 //! ``` no_run
-//! use driver_sgtl5000::SGTL5000;
+//! use driver_sgtl5000::{
+//!     DapInput, DacInput, FilterType, I2sOutput, LowPassSlope, MicrophoneBiasVoltage,
+//!     MicrophoneGain, SurroundMode, SGTL5000,
+//! };
 //!
-//! // Make sure you provide the NXP SGTL5000 with a MCLK signal first before using I2C.
-//! fn main() {
-//!     
-//!     ...
-//!
-//!     // Setup the I2C peripherals.
-//!     // Depending  on your target system and selected pins, this must be adapted to you needs
-//!     let mut config = Config::default();
-//!     let mut i2c = I2c::new(peripherals.I2C0, config)
+//! // Make sure you provide the NXP SGTL5000 with an MCLK signal first before using I2C.
+//! async fn main() {
+//!     // Setup the I2C peripheral.
+//!     // Depending on your target system and selected pins, this must be adapted to your needs.
+//!     let config = Config::default();
+//!     let i2c = I2c::new(peripherals.I2C0, config)
 //!         .with_sda(peripherals.GPIO17)
 //!         .with_scl(peripherals.GPIO18);
 //!
-//!     // Initialize the driver using the I2C peripheral
+//!     // Initialize the driver using the I2C peripheral.
+//!     // Use `SGTL5000::new_alternate_address(i2c)` for I2C address 0x2A instead of 0x0A.
 //!     let mut sgtl500 = SGTL5000::new(i2c);
-//!     // Check if the codec is ready!
-//!     sgtl500.ready();
-//!     // Initalized the codec
-//!     sgtl500.init();
-//!     // Do stuff with the codec
-//!     sgtl500.headphone_volume(60);
-//!     sgtl500.headphone_unmute();
 //!
-//!     ...
+//!     // Check that the codec responds with the expected chip ID and read its revision.
+//!     if sgtl500.ready().await.unwrap() {
+//!         println!(
+//!             "SGTL5000 chip ID 0x{:02x}, revision 0x{:02x}",
+//!             sgtl500.get_chip_id().await.unwrap(),
+//!             sgtl500.get_chip_revision().await.unwrap(),
+//!         );
+//!     }
+//!
+//!     // Initialize and power up the codec (44.1 kHz, 256*Fs MCLK, 16-bit I2S slave by default).
+//!     sgtl500.init().await.unwrap();
+//!     sgtl500.power_up().await.unwrap();
+//!     sgtl500.set_i2s_sclk_32fs(false).await.unwrap();
+//!
+//!     // Input path: microphone or line-in, ADC gain, preamp gain, and mic bias voltage.
+//!     sgtl500
+//!         .select_adc_input(driver_sgtl5000::AdcInputSources::Microphone)
+//!         .await
+//!         .unwrap();
+//!     sgtl500.set_adc_gain(4).await.unwrap(); // 1.5 dB steps, 0..=15
+//!     sgtl500.set_microphone_gain(20).await.unwrap(); // 0, 20, 30, or 40 dB
+//!     sgtl500.configure_microphone(MicrophoneGain::Db20).await.unwrap();
+//!     sgtl500
+//!         .set_microphone_preamp_gain(MicrophoneGain::Db30)
+//!         .await
+//!         .unwrap();
+//!     sgtl500
+//!         .set_microphone_bias_voltage(MicrophoneBiasVoltage::V2_00)
+//!         .await
+//!         .unwrap();
+//!     sgtl500.linein_level(10).await.unwrap(); // 0..=15
+//!
+//!     // Output path: DAC/headphone and line-out levels, mutes, and input selection.
+//!     sgtl500.dac_volume(0x3C).await.unwrap(); // 0x3C = 0 dB, 0xF0 = -90 dB
+//!     sgtl500.headphone_volume(60).await.unwrap(); // 0..=127
+//!     sgtl500.unmute_headphone().await.unwrap();
+//!     sgtl500.unmute_linout().await.unwrap();
+//!     sgtl500.lineout_level(20).await.unwrap(); // 13..=31
+//!     sgtl500
+//!         .select_headphone_input(driver_sgtl5000::HeadphoneInputSources::DAC)
+//!         .await
+//!         .unwrap();
+//!
+//!     // Digital audio routing: ADC/I2S/DAP/DAC, I2S output, and the DAP mixer.
+//!     sgtl500.set_dap_powered(true).await.unwrap();
+//!     sgtl500.set_dap_enabled(true).await.unwrap();
+//!     sgtl500.set_dap_input(DapInput::I2s).await.unwrap();
+//!     sgtl500.set_dap_mixer_input(DapInput::Adc).await.unwrap();
+//!     sgtl500.set_dap_mixer_enabled(true).await.unwrap();
+//!     sgtl500.set_dac_input(DacInput::Dap).await.unwrap();
+//!     sgtl500.set_i2s_output(I2sOutput::Dap).await.unwrap();
+//!
+//!     // Or use the convenience routing helpers for audio processing and mixing.
+//!     sgtl500.enable_audio_processing().await.unwrap();
+//!     sgtl500.enable_bass_enhance().await.unwrap();
+//!     sgtl500.enable_mixer().await.unwrap();
+//!     sgtl500.set_main_channel_volume_level().await.unwrap();
+//!     sgtl500.set_mix_channel_volume_level().await.unwrap();
+//!     sgtl500.enable_surround().await.unwrap();
+//!     sgtl500.set_surround_mode(SurroundMode::Stereo).await.unwrap();
+//!     sgtl500.set_surround_depth(3).await.unwrap(); // 0..=7
+//!     sgtl500.disable_surround().await.unwrap();
+//!
+//!     // Parametric EQ filters: normalized cutoff/resonance 0..=65535.
+//!     // (Configured bands are not active until `set_parametric_eq_enabled(true)`.)
+//!     sgtl500.configure_low_pass(8_000, 32_768).await.unwrap();
+//!     sgtl500
+//!         .configure_low_pass_with_slope(8_000, 32_768, LowPassSlope::Db24)
+//!         .await
+//!         .unwrap();
+//!     sgtl500
+//!         .configure_filter_with_slope(4_000, 32_768, FilterType::HighPass, LowPassSlope::Db12)
+//!         .await
+//!         .unwrap();
+//!     sgtl500
+//!         .configure_filter_with_slope(16_000, 32_768, FilterType::BandPass, LowPassSlope::Db12)
+//!         .await
+//!         .unwrap();
+//!     sgtl500
+//!         .configure_filter_with_slope(1_000, 32_768, FilterType::Notch, LowPassSlope::Db12)
+//!         .await
+//!         .unwrap();
+//!     // For shelves, resonance selects gain from -12 dB to +12 dB in 1 dB steps.
+//!     sgtl500
+//!         .configure_filter_with_slope(2_000, 40_000, FilterType::LowShelf, LowPassSlope::Db12)
+//!         .await
+//!         .unwrap();
+//!     sgtl500
+//!         .configure_filter_with_slope(20_000, 25_000, FilterType::HighShelf, LowPassSlope::Db12)
+//!         .await
+//!         .unwrap();
+//!     sgtl500.set_parametric_eq_enabled(true).await.unwrap();
+//!
+//!     // Bypass the processing, mute the outputs, and power off again when done.
+//!     sgtl500.set_parametric_eq_enabled(false).await.unwrap();
+//!     sgtl500.disable_audio_processing().await.unwrap();
+//!     sgtl500.mute_headphone().await.unwrap();
+//!     sgtl500.mute_lineout().await.unwrap();
 //! }
 //! ```
 //!
