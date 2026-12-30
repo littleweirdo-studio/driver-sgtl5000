@@ -126,6 +126,5 @@ async fn main(spawner: Spawner) {
                 buffer.len()
             });
         }
-     
     }
 }

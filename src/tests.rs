@@ -112,8 +112,7 @@ fn low_pass_matches_fixed_point_section_and_has_second_order_rolloff() {
 #[test]
 fn filter_types_match_state_variable_responses() {
     let cutoff = 8_000;
-    let natural_frequency =
-        (f64::from(cutoff) / f64::from(u16::MAX)).atan() / std::f64::consts::PI;
+    let natural_frequency = (f64::from(cutoff) / f64::from(u16::MAX)).atan() / std::f64::consts::PI;
     let low_pass = filter_coefficients(cutoff, 0, FilterType::LowPass).unwrap();
     let high_pass = filter_coefficients(cutoff, 0, FilterType::HighPass).unwrap();
     let band_pass = filter_coefficients(cutoff, 0, FilterType::BandPass).unwrap();
@@ -174,11 +173,9 @@ fn shelf_extremes_fit_codec_coefficients_and_zero_cutoff_is_stable() {
             for control in [0, u16::MAX / 2, u16::MAX] {
                 for cutoff in 0..=u16::MAX {
                     let coefficients = shelf_coefficients(cutoff, control, kind, slope);
-                    assert!(
-                        coefficients
-                            .iter()
-                            .all(|&c| (-(1 << 19)..(1 << 19)).contains(&c))
-                    );
+                    assert!(coefficients
+                        .iter()
+                        .all(|&c| (-(1 << 19)..(1 << 19)).contains(&c)));
                     assert!(i64::from(coefficients[3]) < BIQUAD_SCALE);
                 }
             }
@@ -198,12 +195,10 @@ fn configures_four_sections_for_a_24_db_shelf() {
     .unwrap();
     assert_eq!(codec.i2c.registers[&DAP_PEQ] & 7, 4);
     for band in 0..4 {
-        assert!(
-            codec
-                .i2c
-                .writes
-                .contains(&(DAP_FILTER_COEF_ACCESS, 0x0100 | band))
-        );
+        assert!(codec
+            .i2c
+            .writes
+            .contains(&(DAP_FILTER_COEF_ACCESS, 0x0100 | band)));
     }
 }
 
@@ -267,13 +262,8 @@ fn configures_two_high_pass_sections_for_24_db_per_octave() {
     mock.registers.insert(DAP_PEQ, 0x00f6);
     let mut codec = SGTL5000::new(mock);
 
-    run(codec.configure_filter_with_slope(
-        8_000,
-        32_000,
-        FilterType::HighPass,
-        LowPassSlope::Db24,
-    ))
-    .unwrap();
+    run(codec.configure_filter_with_slope(8_000, 32_000, FilterType::HighPass, LowPassSlope::Db24))
+        .unwrap();
 
     assert_eq!(codec.i2c.registers[&DAP_PEQ], 0x00f2);
     assert_eq!(codec.i2c.writes[11], (DAP_FILTER_COEF_ACCESS, 0x0100));
@@ -364,7 +354,10 @@ fn microphone_gain_uses_documented_steps_and_preserves_bias() {
     run(codec.set_microphone_gain(20)).unwrap();
     assert_eq!(codec.i2c.registers[&CHIP_MIC_CTRL], 0x8325);
     let calls = codec.i2c.calls;
-    assert_eq!(run(codec.set_microphone_gain(10)), Err(InputGainError::InvalidValue));
+    assert_eq!(
+        run(codec.set_microphone_gain(10)),
+        Err(InputGainError::InvalidValue)
+    );
     assert_eq!(codec.i2c.calls, calls);
 }
 
@@ -404,9 +397,15 @@ fn adc_gain_preserves_attenuation_and_rejects_invalid_values() {
         run(codec.set_adc_gain(step)).unwrap();
         assert_eq!(codec.i2c.registers[&CHIP_ANA_ADC_CTRL], expected);
     }
-    assert_eq!(run(codec.set_adc_gain(16)), Err(InputGainError::InvalidValue));
+    assert_eq!(
+        run(codec.set_adc_gain(16)),
+        Err(InputGainError::InvalidValue)
+    );
     codec.i2c.fail_on = Some(codec.i2c.calls + 1);
-    assert_eq!(run(codec.set_adc_gain(1)), Err(InputGainError::I2c(ErrorKind::Bus)));
+    assert_eq!(
+        run(codec.set_adc_gain(1)),
+        Err(InputGainError::I2c(ErrorKind::Bus))
+    );
 }
 
 #[test]
@@ -487,4 +486,42 @@ fn invalid_parameters_and_i2c_errors_are_reported() {
     assert_eq!(codec.i2c.registers[&DAP_FILTER_COEF_ACCESS], 0);
     codec.i2c.fail_on = Some(4);
     assert_eq!(run(codec.set_dap_enabled(true)), Err(ErrorKind::Bus));
+}
+
+#[test]
+fn line_levels_clamp_and_preserve_unrelated_bits() {
+    let mut mock = MockI2c::default();
+    mock.registers.insert(CHIP_ANA_ADC_CTRL, 0x8100);
+    let mut codec = SGTL5000::new(mock);
+    run(codec.linein_level(20)).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_ANA_ADC_CTRL], 0x81ff);
+    run(codec.linein_level(10)).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_ANA_ADC_CTRL], 0x81aa);
+
+    run(codec.lineout_level(5)).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_LINE_OUT_VOL], 0x0d0d);
+    run(codec.lineout_level(40)).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_LINE_OUT_VOL], 0x1f1f);
+}
+
+#[test]
+fn lineout_mute_controls_update_high_register_byte() {
+    let mut mock = MockI2c::default();
+    mock.registers.insert(CHIP_ANA_CTRL, 0x0000);
+    let mut codec = SGTL5000::new(mock);
+    run(codec.mute_lineout()).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_ANA_CTRL], 0x0100);
+    run(codec.unmute_lineout()).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_ANA_CTRL], 0x0000);
+}
+
+#[test]
+fn disabling_audio_processing_restores_default_routing() {
+    let mut codec = SGTL5000::new(MockI2c::default());
+    run(codec.enable_audio_processing()).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_SSS_CTRL], 0x0073);
+    assert_eq!(codec.i2c.registers[&DAP_CONTROL], 0x0001);
+    run(codec.disable_audio_processing()).unwrap();
+    assert_eq!(codec.i2c.registers[&CHIP_SSS_CTRL], 0x0010);
+    assert_eq!(codec.i2c.registers[&DAP_CONTROL], 0x0000);
 }
